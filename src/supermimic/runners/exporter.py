@@ -107,6 +107,58 @@ class _SingleEncoderOnnx(nn.Module):
     return self.decoder(torch.cat([z, history_n.flatten(start_dim=1)], dim=-1))
 
 
+class _EncoderOnlyOnnx(nn.Module):
+  """Standalone task encoder slice: ``goal → latent_z`` in ``[-1, 1]^latent_dim``.
+
+  Matches the encoder branch of :class:`_SingleEncoderOnnx` (``goal_normalizer``
+  followed by ``encoder`` and ``tanh``) so composing its output with
+  :class:`_DecoderOnlyOnnx` reproduces :class:`_SingleEncoderOnnx` numerically.
+  """
+
+  def __init__(self, actor: MultiEncoderAE, task_name: str) -> None:
+    super().__init__()
+    if task_name not in actor.encoders:
+      raise KeyError(
+        f"Unknown task '{task_name}'; available: {sorted(actor.encoders.keys())}"
+      )
+    self.goal_normalizer = actor.goal_normalizers[task_name]
+    self.encoder = actor.encoders[task_name]
+    self.goal_dim = next(ts for ts in actor.task_specs if ts.name == task_name).goal_dim
+    self.latent_dim = actor.latent_dim
+
+  def forward(self, goal: torch.Tensor) -> torch.Tensor:
+    return torch.tanh(self.encoder(self.goal_normalizer(goal)))
+
+
+class _DecoderOnlyOnnx(nn.Module):
+  """Standalone shared decoder slice: ``(obs, latent_z) → actions``.
+
+  Consumes the TERM-MAJOR ``history_length``-frame proprio stack (mjlab's native
+  deploy layout) plus an external bounded latent ``latent_z`` in
+  ``[-1, 1]^latent_dim``, converts the obs stack internally via
+  :func:`term_major_to_temporal`, applies ``obs_normalizer``, and evaluates the
+  shared ``decoder``.
+  """
+
+  def __init__(self, actor: MultiEncoderAE, term_widths: list[int]) -> None:
+    super().__init__()
+    if sum(term_widths) != actor.obs_dim:
+      raise ValueError(
+        f"sum(term_widths)={sum(term_widths)} must equal actor.obs_dim={actor.obs_dim}"
+      )
+    self.obs_normalizer = actor.obs_normalizer
+    self.decoder = actor.decoder
+    self.history_length = actor.history_length
+    self.hist_size = actor.history_length * actor.obs_dim
+    self.latent_dim = actor.latent_dim
+    self.term_widths = list(term_widths)
+
+  def forward(self, obs: torch.Tensor, latent_z: torch.Tensor) -> torch.Tensor:
+    history = term_major_to_temporal(obs, self.term_widths, self.history_length)
+    history_n = self.obs_normalizer(history)
+    return self.decoder(torch.cat([latent_z, history_n.flatten(start_dim=1)], dim=-1))
+
+
 _MOTION_OUTPUT_NAMES = [
   "actions",
   "joint_pos",
@@ -318,4 +370,111 @@ def export_actor_as_onnx(
   )
   if replay is not None:
     written.append(replay)
+  return written
+
+
+def export_decoder_as_onnx(
+  actor: MultiEncoderAE,
+  path: str,
+  term_widths: list[int],
+  env: ManagerBasedRlEnv | None = None,
+  run_name: str = "",
+  filename: str = "decoder.onnx",
+) -> str:
+  """Export the standalone shared decoder to ``<path>/<filename>``.
+
+  Graph contract: ``(obs, latent_z) → actions`` where ``obs`` has shape
+  ``(1, history_length * obs_dim)`` in term-major order and ``latent_z`` has
+  shape ``(1, latent_dim)``. When ``env`` is provided, base mjlab deploy
+  metadata (joint names, PD gains, action scale/offset, history lengths) plus
+  split-export fields are attached to the ONNX file.
+  """
+  wrapper = _DecoderOnlyOnnx(actor, term_widths)
+  onnx_path = _export_module(
+    wrapper,
+    (torch.zeros(1, wrapper.hist_size), torch.zeros(1, wrapper.latent_dim)),
+    ["obs", "latent_z"],
+    ["actions"],
+    path,
+    filename,
+  )
+  if env is not None:
+    metadata = get_base_metadata(env, run_name)
+    actor_terms = list(metadata["observation_names"])
+    metadata["observation_history_lengths"] = [actor.history_length] * len(actor_terms)
+    metadata["latent_dim"] = actor.latent_dim
+    metadata["obs_term_widths"] = list(term_widths)
+    metadata["split_role"] = "decoder"
+    attach_metadata_to_onnx(onnx_path, metadata)
+  return onnx_path
+
+
+def export_encoder_as_onnx(
+  actor: MultiEncoderAE,
+  task_name: str,
+  path: str,
+  env: ManagerBasedRlEnv | None = None,
+  run_name: str = "",
+  filename: str | None = None,
+) -> str:
+  """Export one standalone task encoder to ``<path>/enc_<task_name>.onnx``.
+
+  Graph contract: ``(goal) → latent_z`` with ``goal`` of shape ``(1, goal_dim)``
+  and ``latent_z`` of shape ``(1, latent_dim)`` bounded in ``[-1, 1]``.
+  """
+  wrapper = _EncoderOnlyOnnx(actor, task_name)
+  out_name = filename or f"enc_{task_name}.onnx"
+  onnx_path = _export_module(
+    wrapper,
+    (torch.zeros(1, wrapper.goal_dim),),
+    ["goal"],
+    ["latent_z"],
+    path,
+    out_name,
+  )
+  if env is not None:
+    metadata = {
+      "run_name": run_name,
+      "task_name": task_name,
+      "goal_dim": wrapper.goal_dim,
+      "latent_dim": wrapper.latent_dim,
+      "split_role": "encoder",
+    }
+    attach_metadata_to_onnx(onnx_path, metadata)
+  return onnx_path
+
+
+def export_split_actor_as_onnx(
+  actor: MultiEncoderAE,
+  path: str,
+  term_widths: list[int],
+  env: ManagerBasedRlEnv | None = None,
+  run_name: str = "",
+  task_names: list[str] | None = None,
+) -> list[str]:
+  """Export ``decoder.onnx`` plus one ``enc_<task>.onnx`` per selected task.
+
+  Unlike ``policy_motion.onnx``, split exports contain no motion-clip lookup
+  tables, so their size stays constant regardless of dataset length.
+  """
+  written = [
+    export_decoder_as_onnx(
+      actor=actor,
+      path=path,
+      term_widths=term_widths,
+      env=env,
+      run_name=run_name,
+    )
+  ]
+  names = task_names if task_names is not None else [ts.name for ts in actor.task_specs]
+  for name in names:
+    written.append(
+      export_encoder_as_onnx(
+        actor=actor,
+        task_name=name,
+        path=path,
+        env=env,
+        run_name=run_name,
+      )
+    )
   return written

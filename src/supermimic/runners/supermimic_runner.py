@@ -23,7 +23,10 @@ from supermimic.learners.wm_learner import WorldModelLearner, WorldModelLearnerC
 from supermimic.models import Dynamics, MultiEncoderAE, build_mlp
 from supermimic.replay_buffer import FieldSpec, ReplayBuffer
 from supermimic.representations import StateRepresentation, create_representation
-from supermimic.runners.exporter import export_actor_as_onnx
+from supermimic.runners.exporter import (
+  export_actor_as_onnx,
+  export_split_actor_as_onnx,
+)
 from supermimic.runners.reset_sampling import ReturnSampler, ReturnSamplerCfg
 from supermimic.sim_context import SimContext
 from supermimic.tasks.task_spec import (
@@ -662,18 +665,25 @@ class SuperMimicRunner:
           critic_path = str(log_dir / "critic.pt")
           torch.save(critic.state_dict(), critic_path)
           checkpoint_files.append(critic_path)
-        # Skip ONNX export on huge datasets.
-        if (
-          self._representation.actor_obs_mode == "proprio"
-          and self.motion.time_step_total <= 15_000
-        ):
-          checkpoint_files += export_actor_as_onnx(
+        if self._representation.actor_obs_mode == "proprio":
+          term_widths = self._representation.proprio_term_widths(self._num_actions)
+          # Split decoder/encoder ONNX carry no motion lookup tables, so always export.
+          checkpoint_files += export_split_actor_as_onnx(
             actor=self.policy_learner.actor,
             env=self.env.unwrapped,
             path=str(log_dir),
             run_name=wandb.run.name,
-            term_widths=self._representation.proprio_term_widths(self._num_actions),
+            term_widths=term_widths,
           )
+          # Skip monolithic motion-table ONNX export on huge datasets.
+          if self.motion.time_step_total <= 15_000:
+            checkpoint_files += export_actor_as_onnx(
+              actor=self.policy_learner.actor,
+              env=self.env.unwrapped,
+              path=str(log_dir),
+              run_name=wandb.run.name,
+              term_widths=term_widths,
+            )
         upload = uploader.submit(log_model_artifact, checkpoint_files)
 
     uploader.shutdown()
